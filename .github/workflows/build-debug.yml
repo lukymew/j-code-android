@@ -1,0 +1,89 @@
+name: build-debug
+
+# Compila o APK debug (arm64-v8a apenas) e o publica como artefato do run.
+# Não assina com chave de release e não toca nos segredos do ambiente release.
+#
+# O primeiro build nativo precisa de rede: o CMake baixa dependências fixadas
+# (tree-sitter, libgit2, ...). Os runners do GitHub têm rede aberta; o cache do
+# Gradle acelera apenas a parte Java/Kotlin.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Mesma versão fixada em build.gradle.kts (jcodeNdkVersion) e em release.yml.
+  NDK_VERSION: '30.0.16248370'
+
+jobs:
+  debug-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Liberar espaço no runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          df -h /
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Instalar as peças do SDK que o build fixa
+        run: |
+          set -eu
+          SDKM="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install \
+            "platforms;android-37.1" \
+            "build-tools;36.0.0" \
+            "ndk;${NDK_VERSION}"
+          [ -n "${ANDROID_HOME:-}" ] || { echo "::error::ANDROID_HOME não definido"; exit 1; }
+          usable="$(ls "$ANDROID_HOME/cmake" 2>/dev/null | awk -F. '$1 * 100000 + $2 >= 300024' | tail -1)"
+          [ -n "$usable" ] || {
+            echo "::error::nenhum CMake >= 3.24 instalado"
+            ls "$ANDROID_HOME/cmake" 2>/dev/null || true
+            exit 1
+          }
+          echo "CMake que o build vai usar: $usable"
+
+      - name: Desativar o cargo (usar os stubs CMake)
+        run: |
+          set -eu
+          for d in "$HOME/.cargo/bin" "${CARGO_HOME:-/nonexistent}/bin" /usr/share/rust/.cargo/bin /usr/local/bin /usr/bin; do
+            if [ -f "$d/cargo" ]; then sudo mv "$d/cargo" "$d/cargo.disabled"; echo "desativado: $d/cargo"; fi
+          done
+          if command -v cargo >/dev/null 2>&1; then
+            echo "::error::cargo ainda está no PATH: $(command -v cargo)"; exit 1
+          fi
+
+      - name: Compilar o APK debug
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Conferir o APK
+        run: |
+          set -eu
+          apk="$(find app/build/outputs/apk/debug -name '*.apk' | head -1)"
+          [ -n "$apk" ] || { echo "::error::nenhum APK em app/build/outputs/apk/debug"; exit 1; }
+          ls -l "$apk"
+          echo "APK: $apk ($(du -h "$apk" | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jcode-debug-arm64
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
